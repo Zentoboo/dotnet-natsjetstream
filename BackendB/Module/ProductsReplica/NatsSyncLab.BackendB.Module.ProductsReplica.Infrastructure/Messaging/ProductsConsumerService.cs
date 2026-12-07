@@ -26,11 +26,18 @@ internal sealed class ProductsConsumerService(
     ILogger<ProductsConsumerService> logger) : BackgroundService
 {
     private const string ConsumerName = "b-products-replica";
-    private const string ProductSubject = "a.events.product.>";
     private const long MaxDeliveryAttempts = 5;
     private const long DeadLetterDeliveryAttempt = MaxDeliveryAttempts - 1;
+
+    /// <summary>
+    /// Identifies this consumer process. Used to keep dead-letter message ids unique per
+    /// instance, so a stream sequence reset cannot cause a deduplicated dead letter.
+    /// </summary>
+    private readonly string _instanceId = Guid.NewGuid().ToString("N")[..8];
+
     private static readonly TimeSpan FailureDelay = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan MessageErrorDelay = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan DatabaseUnavailableDelay = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan[] RetryDelays =
     [
         TimeSpan.FromSeconds(1),
@@ -45,8 +52,29 @@ internal sealed class ProductsConsumerService(
         {
             try
             {
+                // Pause the consumer while the database is unavailable.
+                // Messages remain in the JetStream consumer; they are fetched once the DB recovers.
+                if (!await IsDatabaseHealthyAsync(stoppingToken))
+                {
+                    logger.LogWarning(
+                        "Database unavailable; pausing consumer '{ConsumerName}' until it recovers.",
+                        ConsumerName);
+                    await Task.Delay(DatabaseUnavailableDelay, stoppingToken);
+                    continue;
+                }
+
                 var consumer = await CreateConsumerAsync(stoppingToken);
-                await ConsumeAsync(consumer, stoppingToken);
+                try
+                {
+                    // The fetch loop honors stoppingToken. The currently in-flight
+                    // message is drained using CancellationToken.None (see ConsumeAsync),
+                    // so its DB work and ACK complete before shutdown.
+                    await ConsumeAsync(consumer, stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    break;
+                }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -61,6 +89,21 @@ internal sealed class ProductsConsumerService(
         }
     }
 
+    private async Task<bool> IsDatabaseHealthyAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using var scope = scopeFactory.CreateAsyncScope();
+            var contextFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<ProductsReplicaDbContext>>();
+            await using var context = await contextFactory.CreateDbContextAsync(cancellationToken);
+            return await context.Database.CanConnectAsync(cancellationToken);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private async Task<INatsJSConsumer> CreateConsumerAsync(CancellationToken cancellationToken)
     {
         var config = new ConsumerConfig(ConsumerName)
@@ -69,7 +112,7 @@ internal sealed class ProductsConsumerService(
             AckWait = TimeSpan.FromSeconds(30),
             MaxDeliver = MaxDeliveryAttempts,
             DeliverPolicy = ConsumerConfigDeliverPolicy.All,
-            FilterSubject = ProductSubject,
+            FilterSubject = Subjects.ProductFilterSubject,
         };
 
         return await jetStream.CreateOrUpdateConsumerAsync(
@@ -101,11 +144,15 @@ internal sealed class ProductsConsumerService(
                 continue;
             }
 
+            // Use CancellationToken.None here so that shutdown's in-flight message
+            // (the currently processing event) finishes its DB work and ACK before the
+            // consumer loop exits. The outer ExecuteAsync already ensures the DB is
+            // healthy before calling ConsumeAsync.
             var started = Stopwatch.GetTimestamp();
 
             try
             {
-                var outcome = await HandleAsync(message, cancellationToken);
+                var outcome = await HandleAsync(message, CancellationToken.None);
 
                 Chaos.KillPoint("consumer-after-commit-before-ack");
 
@@ -366,7 +413,7 @@ internal sealed class ProductsConsumerService(
         var ack = await jetStream.PublishAsync(
             $"{options.DeadLetterSubjectPrefix}.product.failed",
             DeadLetterEnvelopeSerializer.Serialize(deadLetter),
-            opts: new NatsJSPubOpts { MsgId = BuildDeadLetterMessageId(message, eventId) },
+            opts: new NatsJSPubOpts { MsgId = BuildDeadLetterMessageId(message, eventId, _instanceId) },
             cancellationToken: cancellationToken);
 
         if (ack.Error is not null)
@@ -426,9 +473,9 @@ internal sealed class ProductsConsumerService(
     private static long GetDeliveryCount(INatsJSMsg<byte[]> message) =>
         message.Metadata is { } metadata ? (long)metadata.NumDelivered : 0;
 
-    private static string BuildDeadLetterMessageId(INatsJSMsg<byte[]> message, Guid? eventId) =>
+    private static string BuildDeadLetterMessageId(INatsJSMsg<byte[]> message, Guid? eventId, string instanceId) =>
         message.Metadata is { } metadata
-            ? $"{metadata.Stream}.{metadata.Sequence.Stream}"
+            ? $"{instanceId}.{metadata.Stream}.{metadata.Sequence.Stream}"
             : eventId?.ToString() ?? Guid.NewGuid().ToString();
 
     private enum HandleOutcome

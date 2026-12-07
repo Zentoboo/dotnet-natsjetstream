@@ -5,6 +5,12 @@ public static class Subjects
     public const string SourceA = "a.events.>";
     public const string SourceB = "b.events.>";
 
+    /// <summary>
+    /// Subject filter used by the ProductsReplica consumer.
+    /// Consumers subscribe with this filter; NATS delivers matching messages.
+    /// </summary>
+    public const string ProductFilterSubject = "a.events.product.>";
+
     public static string Upserted(string source, string entityType) =>
         $"{source}.events.{entityType}.upserted";
 
